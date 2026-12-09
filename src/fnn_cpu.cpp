@@ -1,0 +1,173 @@
+#include "fnn.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <utility>
+
+namespace ml {
+namespace {
+
+void sgd_update(std::vector<float>& weights, const std::vector<float>& gradient, double step) {
+    for (size_t i = 0; i < weights.size(); ++i) {
+        const double next = weights[i] - step * gradient[i];
+        if (!std::isfinite(next) || std::abs(next) > std::numeric_limits<float>::max()) {
+            throw std::runtime_error("non-finite FNN parameter update. Try a smaller --lr.");
+        }
+        weights[i] = static_cast<float>(next);
+    }
+}
+
+}  // namespace
+
+FnnCpu::FnnCpu(FnnOptions options) : options_(options) {
+    validate_fnn_options(options);
+}
+
+void FnnCpu::forward(const Parameters& params, const int32_t* indices, const float* values,
+                     size_t attributes, std::vector<float>& hidden, std::vector<float>& logits) {
+    const size_t width = hidden.size();
+    const size_t classes = logits.size();
+    std::copy(params.hidden_bias.begin(), params.hidden_bias.end(), hidden.begin());
+    // Each encoded attribute contributes to a single input feature.
+    for (size_t a = 0; a < attributes; ++a) {
+        const float* weights = params.input_weights.data() + static_cast<size_t>(indices[a]) * width;
+        for (size_t h = 0; h < width; ++h) {
+            hidden[h] += values[a] * weights[h];
+        }
+    }
+    for (float& activation : hidden) {
+        activation = std::max(activation, 0.0f);
+    }
+
+    std::copy(params.output_bias.begin(), params.output_bias.end(), logits.begin());
+    for (size_t h = 0; h < width; ++h) {
+        const float* weights = params.output_weights.data() + h * classes;
+        for (size_t c = 0; c < classes; ++c) {
+            logits[c] += hidden[h] * weights[c];
+        }
+    }
+    for (float logit : logits) {
+        if (!std::isfinite(logit)) throw std::runtime_error("non-finite FNN logit");
+    }
+}
+
+// Reuse the logits buffer for dL/d(logits) = softmax(logits) - one_hot(target).
+double FnnCpu::softmax_loss_and_delta(std::vector<float>& logits, int32_t target, bool measure_loss) {
+    const float max_logit = *std::max_element(logits.begin(), logits.end());
+    const double shifted_target = static_cast<double>(logits[target]) - max_logit;
+    double sum = 0;
+    for (float& logit : logits) {
+        logit = std::exp(logit - max_logit);
+        sum += logit;
+    }
+    for (float& delta : logits) {
+        delta = static_cast<float>(delta / sum);
+    }
+    logits[target] -= 1.0f;
+    return measure_loss ? std::log(sum) - shifted_target : 0.0;
+}
+
+void FnnCpu::accumulate_gradient(const Parameters& params, const int32_t* indices, const float* values,
+                                 size_t attributes, const std::vector<float>& hidden,
+                                 const std::vector<float>& output_delta, std::vector<float>& hidden_delta,
+                                 Parameters& gradient) {
+    const size_t width = hidden.size();
+    const size_t classes = output_delta.size();
+    for (size_t c = 0; c < classes; ++c) {
+        gradient.output_bias[c] += output_delta[c];
+    }
+    for (size_t h = 0; h < width; ++h) {
+        hidden_delta[h] = 0.0f;
+        if (hidden[h] <= 0.0f) continue;
+
+        const float* weights = params.output_weights.data() + h * classes;
+        float* weight_gradient = gradient.output_weights.data() + h * classes;
+        for (size_t c = 0; c < classes; ++c) {
+            weight_gradient[c] += hidden[h] * output_delta[c];
+            hidden_delta[h] += weights[c] * output_delta[c];
+        }
+        gradient.hidden_bias[h] += hidden_delta[h];
+    }
+    for (size_t a = 0; a < attributes; ++a) {
+        float* weight_gradient = gradient.input_weights.data() + static_cast<size_t>(indices[a]) * width;
+        for (size_t h = 0; h < width; ++h) {
+            weight_gradient[h] += values[a] * hidden_delta[h];
+        }
+    }
+}
+
+void FnnCpu::apply_batch_gradient(Parameters& params, const Parameters& gradient,
+                                  double learning_rate, size_t batch_size) {
+    const double step = learning_rate / batch_size;
+    sgd_update(params.input_weights, gradient.input_weights, step);
+    sgd_update(params.hidden_bias, gradient.hidden_bias, step);
+    sgd_update(params.output_weights, gradient.output_weights, step);
+    sgd_update(params.output_bias, gradient.output_bias, step);
+}
+
+void FnnCpu::fit(const Dataset& train) {
+    const size_t rows = train.num_rows();
+    const size_t attributes = train.num_attrs();
+    const size_t classes = train.num_classes();
+    validate_fnn_training_data(train);
+
+    Encoder encoder;
+    encoder.fit(train);
+    std::vector<int32_t> indices;
+    std::vector<float> values;
+    encoder.transform(train, indices, values);
+
+    const size_t inputs = encoder.num_features();
+    const size_t width = options_.hidden;
+    Parameters params(inputs, width, classes);
+    Parameters gradient(inputs, width, classes);
+    Rng batch_rng = initialize_fnn_parameters(params, options_.seed);
+
+    std::vector<float> hidden(width), hidden_delta(width), logits(classes);
+    auto step = [&](const size_t* batch_rows, int count, bool measure_loss) {
+        gradient.clear();
+        double loss = 0;
+        for (int i = 0; i < count; ++i) {
+            const size_t row = batch_rows[i];
+            const size_t offset = row * attributes;
+            forward(params, indices.data() + offset, values.data() + offset, attributes, hidden, logits);
+            loss += softmax_loss_and_delta(logits, train.y[row], measure_loss);
+            accumulate_gradient(params, indices.data() + offset, values.data() + offset,
+                                attributes, hidden, logits, hidden_delta, gradient);
+        }
+        apply_batch_gradient(params, gradient, options_.learning_rate, count);
+        return loss;
+    };
+    const auto stats = train_fnn_batches(rows, options_, batch_rng, step);
+
+    encoder_ = std::move(encoder);
+    params_ = std::move(params);
+    stats_ = stats;
+}
+
+std::vector<int32_t> FnnCpu::predict(const Dataset& test) {
+    if (params_.output_bias.empty()) throw std::logic_error("fit the FNN before predicting");
+
+    std::vector<int32_t> indices;
+    std::vector<float> values;
+    encoder_.transform(test, indices, values);
+    std::vector<float> hidden(params_.hidden_bias.size()), logits(params_.output_bias.size());
+    std::vector<int32_t> labels(test.num_rows());
+    const size_t attributes = test.num_attrs();
+    for (size_t row = 0; row < labels.size(); ++row) {
+        const size_t offset = row * attributes;
+        forward(params_, indices.data() + offset, values.data() + offset, attributes, hidden, logits);
+        // Softmax preserves the ordering, so the largest logit gives the class.
+        labels[row] = static_cast<int32_t>(std::max_element(logits.begin(), logits.end()) - logits.begin());
+    }
+    return labels;
+}
+
+std::vector<std::pair<std::string, double>> FnnCpu::info() const {
+    return {{"features", encoder_.num_features()}, {"parameters", static_cast<double>(params_.count())},
+            {"updates", static_cast<double>(stats_.updates)}, {"last_epoch_loss", stats_.last_epoch_loss}};
+}
+
+}  // namespace ml
